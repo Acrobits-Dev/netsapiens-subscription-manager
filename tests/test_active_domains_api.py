@@ -283,6 +283,43 @@ class ReviewSubscriptionsTest(unittest.TestCase):
 
         self.assertEqual([s.id for s in review.subscriptions_with_outdated_post_url], ["1"])
 
+    def test_rotated_callback_password_marks_existing_subscription_post_url_as_outdated(self):
+        subscription = make_subscription("1", "DomainA", sm.SubscriptionModel.MESSAGE_SESSION)
+        subscription.post_url = subscription.post_url.split("?")[0] + "?password=old-password"
+
+        review = self.review([subscription], active=["DomainA"], available=["DomainA"])
+
+        self.assertEqual([s.id for s in review.subscriptions_with_outdated_post_url], ["1"])
+
+    def test_differently_encoded_current_callback_password_is_not_outdated(self):
+        subscription = make_subscription("1", "DomainA", sm.SubscriptionModel.MESSAGE)
+        subscription.post_url = subscription.post_url.split("?")[0] + "?password=p%40ss%2fword"
+
+        review = self.review([subscription], active=["DomainA"], available=["DomainA"])
+
+        self.assertEqual(review.subscriptions_with_outdated_post_url, [])
+
+    def test_post_url_without_callback_password_is_outdated(self):
+        subscription = make_subscription("1", "DomainA", sm.SubscriptionModel.MESSAGE)
+        subscription.post_url = subscription.post_url.split("?")[0]
+
+        review = self.review([subscription], active=["DomainA"], available=["DomainA"])
+
+        self.assertEqual([s.id for s in review.subscriptions_with_outdated_post_url], ["1"])
+
+    def test_callback_password_in_any_url_form_is_current(self):
+        password = "a+b&c#d=e%f"
+        base_url = f"{CALLBACK_HOST}/netsapiens/callbacks/{CLOUD_ID}/message"
+        for stored in (
+            urllib.parse.quote(password, safe=""),
+            urllib.parse.quote(password, safe="").lower(),
+            password,
+        ):
+            with self.subTest(stored=stored):
+                self.assertTrue(sm._callback_password_is_current(f"{base_url}?password={stored}", password))
+        self.assertFalse(sm._callback_password_is_current(f"{base_url}?password=a+b", password))
+        self.assertFalse(sm._callback_password_is_current(base_url, password))
+
     def test_foreign_subscription_is_untouched(self):
         foreign = make_subscription("2", "DomainB", sm.SubscriptionModel.MESSAGE, host=FOREIGN_CALLBACK_HOST)
 
@@ -419,6 +456,28 @@ class StatusReportTest(unittest.TestCase):
         self.assertEqual(domains["DomainB"]["coverage_status"], "EXCLUDED")
         self.assertEqual(domains["DomainB"]["exclusion_reason"], "NOT_IN_ALLOWED_LIST")
 
+    def test_report_masks_callback_password_of_post_urls(self):
+        domain_infos = [sm.DomainInfo("DomainA", "ResellerA")]
+        selection = make_selection(active=["DomainA"], available=["DomainA"])
+        covered = make_subscription("1", "DomainA", sm.SubscriptionModel.MESSAGE)
+        covered.post_url = covered.post_url.split("?")[0] + "?password=old&pass#word"
+        orphaned = make_subscription("2", "DomainGone", sm.SubscriptionModel.MESSAGE)
+
+        report = sm.build_status_report([covered, orphaned], domain_infos, make_config(), selection, "2026-01-01T00:00:00Z").to_dict()
+
+        domains = {domain["domain"]: domain for domain in report["domains"]}
+        self.assertEqual(
+            domains["DomainA"]["subscriptions"]["message"]["post_url"],
+            f"{CALLBACK_HOST}/netsapiens/callbacks/{CLOUD_ID}/message?password=****",
+        )
+        self.assertEqual(
+            report["orphaned_subscriptions"][0]["post_url"],
+            f"{CALLBACK_HOST}/netsapiens/callbacks/{CLOUD_ID}/message?password=****",
+        )
+
+
+REAL_UPDATE_SUBSCRIPTION = sm.update_subscription
+
 
 class MainFlowTest(unittest.TestCase):
 
@@ -474,6 +533,45 @@ class MainFlowTest(unittest.TestCase):
 
         self.patches["create_subscription"].assert_not_called()
         self.patches["delete_subscription"].assert_called_once_with(mock.ANY, "1")
+
+    def test_rotated_callback_password_is_sent_in_post_url_of_updated_subscriptions(self):
+        client =self.patches["get_authenticated_api_client"].return_value.client
+        client.put_json_with_status.return_value = (True, {})
+        subscriptions = []
+        for subscription_id, model in (("1", sm.SubscriptionModel.MESSAGE), ("2", sm.SubscriptionModel.MESSAGE_SESSION)):
+            subscription = make_subscription(subscription_id, "DomainA", model)
+            subscription.post_url = subscription.post_url.split("?")[0] + "?password=old-password"
+            subscriptions.append(subscription)
+        self.patches["fetch_subscriptions"].return_value = subscriptions
+        active_domains = sm.ActiveDomains(active_domains=["DomainA"], editable_domains=[])
+
+        with mock.patch.object(sm, "fetch_active_domains", return_value=active_domains), \
+                mock.patch.object(sm, "update_subscription", new=REAL_UPDATE_SUBSCRIPTION):
+            sm.main(sm.ProcessingContext())
+
+        put_urls ={call.args[0]: call.args[1]["post-url"] for call in client.put_json_with_status.call_args_list}
+        self.assertEqual(put_urls, {
+            "/ns-api/v2/subscriptions/1": post_url(CLOUD_ID, sm.SubscriptionModel.MESSAGE),
+            "/ns-api/v2/subscriptions/2": post_url(CLOUD_ID, sm.SubscriptionModel.MESSAGE_SESSION),
+        })
+        self.patches["create_subscription"].assert_not_called()
+
+    def test_update_skipped_for_missing_reseller_is_reported_as_failure(self):
+        subscription = make_subscription("1", "DomainA", sm.SubscriptionModel.MESSAGE)
+        subscription.post_url = subscription.post_url.split("?")[0] + "?password=old-password"
+        self.patches["fetch_subscriptions"].return_value = [subscription]
+        self.patches["get_domain_list"].return_value = [sm.DomainInfo("DomainA", "")]
+        active_domains = sm.ActiveDomains(active_domains=["DomainA"], editable_domains=[])
+
+        with mock.patch.object(sm, "fetch_active_domains", return_value=active_domains):
+            sm.main(sm.ProcessingContext())
+
+        self.patches["update_subscription"].assert_not_called()
+        error_logs = [
+            call.kwargs["message"] for call in self.patches["send_script_log"].call_args_list
+            if call.kwargs.get("level") == "ERROR"
+        ]
+        self.assertTrue(any("1 (domain=DomainA, model=message, reseller not found)" in message for message in error_logs))
 
 
 if __name__ == "__main__":

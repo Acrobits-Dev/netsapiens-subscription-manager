@@ -877,7 +877,7 @@ class SubscriptionReport:
             status=subscription.status,
             current_active_server=subscription.current_active_server,
             expires=subscription.subscription_expires,
-            post_url=subscription.post_url,
+            post_url=_mask_callback_password(subscription.post_url),
             error_count=subscription.error_count,
             posts_count=subscription.posts_count
         )
@@ -1128,12 +1128,13 @@ def review_subscriptions(
         subscription for subscription in allowed_subscriptions
         if _is_active_server_invalid(subscription.current_active_server)
     ]
-    # Detect subscriptions whose post-url path no longer matches what the current
-    # config would produce (e.g. created with a wrong cloud_id in a previous run).
-    # These need their body re-posted via update_subscription so the path is healed.
+    # Detect subscriptions whose post-url no longer matches what the current config
+    # would produce (e.g. created with a wrong cloud_id in a previous run, or with a
+    # callback password that has since been rotated). These need their body re-posted
+    # via update_subscription so the post-url is healed.
     subscriptions_with_outdated_post_url = [
         subscription for subscription in allowed_subscriptions
-        if _post_url_path_is_outdated(subscription, config, selection)
+        if _post_url_is_outdated(subscription, config, selection)
     ]
     domains_without_message_subscription: list[str] = []
     domains_without_messagesession_subscription: list[str] = []
@@ -1274,7 +1275,7 @@ def build_status_report(
                 domain=sub.domain,
                 model=sub.model.value,
                 reason="DOMAIN_NOT_IN_API",
-                post_url=sub.post_url
+                post_url=_mask_callback_password(sub.post_url)
             ))
     
     # Keeps the existing report contract: allowed_domains carries the Messaging activeDomains,
@@ -1347,7 +1348,7 @@ def _build_post_url(model: SubscriptionModel, domain: str, config: Config, selec
     and the editable routing loaded from Messaging.
 
     Single source of truth for both creating new subscriptions and validating
-    existing ones (see _post_url_path_is_outdated).
+    existing ones (see _post_url_is_outdated).
     """
     path_suffix = model.to_path_suffix()
     encoded_password = urllib.parse.quote(config.callback_password, safe='')
@@ -1356,27 +1357,46 @@ def _build_post_url(model: SubscriptionModel, domain: str, config: Config, selec
     return f"{config.callback_host}/netsapiens/callbacks/{cloud_id}/{path_suffix}?password={encoded_password}"
 
 
-def _post_url_path_is_outdated(subscription: Subscription, config: Config, selection: DomainSelection) -> bool:
+def _post_url_is_outdated(subscription: Subscription, config: Config, selection: DomainSelection) -> bool:
     """
-    Return True if the subscription's post_url path no longer matches the canonical
-    path computed from the current config (e.g. because cloud_id has changed since
-    the subscription was created).
+    Return True if the subscription's post_url no longer matches the canonical
+    post_url computed from the current config: its path differs (e.g. because
+    cloud_id has changed since the subscription was created) or its callback
+    password differs (the password was rotated in Messaging and CALLBACK_PASSWORD
+    was changed to the new value).
 
-    Compares only the URL path, not the query string. This deliberately ignores
-    incidental differences in the password query parameter (encoding, rotation)
-    and focuses on the cloud_id / model path segment, which is what we want
-    to detect and heal here.
+    The password is current when it is stored as we send it, with another URL
+    encoding, or fully decoded (see _callback_password_is_current), so a different
+    form of the same password never makes every run update every subscription.
 
     Subscriptions whose model is not MESSAGE or MESSAGE_SESSION have no canonical
-    path and are treated as not outdated.
+    post_url and are treated as not outdated.
     """
     if subscription.model not in (SubscriptionModel.MESSAGE, SubscriptionModel.MESSAGE_SESSION):
         return False
     expected_path = urllib.parse.urlparse(
         _build_post_url(subscription.model, subscription.domain, config, selection)
     ).path
-    actual_path = urllib.parse.urlparse(subscription.post_url).path
-    return actual_path != expected_path
+    if urllib.parse.urlparse(subscription.post_url).path != expected_path:
+        return True
+    return not _callback_password_is_current(subscription.post_url, config.callback_password)
+
+
+def _callback_password_is_current(post_url: str, callback_password: str) -> bool:
+    # A decoded password may contain '&', '#' or '+', which a query parser would split
+    # or turn into a space, so the raw value after "password=" is compared first.
+    _, separator, query = post_url.partition("?")
+    if separator and query.startswith("password="):
+        raw_password = query[len("password="):]
+        if callback_password in (raw_password, urllib.parse.unquote(raw_password)):
+            return True
+    passwords = urllib.parse.parse_qs(query, keep_blank_values=True).get("password")
+    return bool(passwords) and passwords[0] == callback_password
+
+
+def _mask_callback_password(post_url: str) -> str:
+    """Hide the password query parameter, up to the end of the URL, before post_url leaves the script."""
+    return re.sub(r"([?&]password=).*$", r"\1****", post_url or "")
 
 
 def _is_active_server_invalid(active_server: str) -> bool:
@@ -2396,7 +2416,7 @@ def main(context: Optional[ProcessingContext] = None):
     print(f"Subscriptions in inactive domains: {_format_subscription_list(inactive_subs)}")
     print(f"Subscriptions in unknown domains: {_format_subscription_list(unknown_subs)}")
     print(f"Subscriptions with invalid active server: {_format_subscription_list(invalid_active_server_subs)}")
-    print(f"Subscriptions with outdated post-url path: {_format_subscription_list(outdated_post_url_subs)}")
+    print(f"Subscriptions with outdated post-url (path or callback password): {_format_subscription_list(outdated_post_url_subs)}")
     print(f"Domains without message subscription: {_format_list_preview(subs_review.domains_without_message_subscription)}")
     print(f"Domains without messagesession subscription: {_format_list_preview(subs_review.domains_without_messagesession_subscription)}")
     print(f"Active domains missing in NetSapiens: {_format_list_preview(subs_review.missing_active_domains)}")
@@ -2414,7 +2434,7 @@ def main(context: Optional[ProcessingContext] = None):
         if not delete_subscription(client, subscription.id):
             failed_deletes.append(subscription.id)
 
-    # Merge subs that need re-posting (invalid active server OR outdated post-url path)
+    # Merge subs that need re-posting (invalid active server OR outdated post-url)
     # and dedup by id so a sub flagged by both conditions is only updated once.
     subscriptions_to_update: list[Subscription] = []
     seen_update_ids: set[str] = set()
@@ -2431,6 +2451,9 @@ def main(context: Optional[ProcessingContext] = None):
         reseller = domain_to_reseller.get(subscription.domain)
         if not reseller:
             print(f"Warning: Could not find reseller for domain {subscription.domain}, skipping subscription update")
+            failed_updates.append(
+                f"{subscription.id} (domain={subscription.domain}, model={subscription.model.value}, reseller not found)"
+            )
             continue
         if not update_subscription(
             client,
