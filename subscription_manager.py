@@ -42,7 +42,7 @@ from typing import Optional, Any, TypeVar, Callable
 # Version Constants
 # ===============================================
 
-SCRIPT_VERSION = "2.1"
+SCRIPT_VERSION = "2.2"
 REPORT_VERSION = 2
 
 
@@ -1817,6 +1817,14 @@ def delete_subscription(client: ApiClient, subscription_id: str) -> bool:
 # ===============================================
 
 _ACTIVE_DOMAINS_TIMEOUT_SECONDS = 15.0
+_ACTIVE_DOMAINS_PAGE_SIZE = 1000
+_ACTIVE_DOMAINS_MAX_PAGES = 1000
+
+
+@dataclass
+class ActiveDomainsPage:
+    domains: ActiveDomains
+    next_page_start: Optional[str]
 
 
 def fetch_active_domains(callback_config: CallbackConfig) -> ActiveDomains:
@@ -1824,57 +1832,124 @@ def fetch_active_domains(callback_config: CallbackConfig) -> ActiveDomains:
     Fetch active and editable domains from the callback host. This is the only
     source of the domain selection; there is no fallback to configuration.
 
-    GET to: {callback_host}/netsapiens/callbacks/{cloud_id}/active-domains?password={callback_password}
+    GET to: {callback_host}/netsapiens/callbacks/{cloud_id}/active-domains
+            ?password={callback_password}&size={page_size}[&pageStart={next_page_start}]
 
-    The exact configured cloud_id (including a possible editable '*' suffix) is used,
+    Active domains are read page by page until nextPageStart is null. The exact
+    configured cloud_id (including a possible editable '*' suffix) is used,
     because the callback host authenticates against the connector of that cloud_id.
 
-    Raises RuntimeError when the request fails or the payload is not a valid
-    {"activeDomains": [...], "editableDomains": [...]} object. An empty body,
-    unparseable JSON or a missing field is never treated as an empty list.
+    Raises RuntimeError when any page fails or is not a valid
+    {"activeDomains": [...], "editableDomains": [...], "nextPageStart": ...} object,
+    when the pages repeat or never end, or when editableDomains differ between pages.
+    An empty body, unparseable JSON or a missing field is never treated as an empty list,
+    so a callback host without paging (no nextPageStart) stops the run before any change.
     """
     encoded_cloud_id = urllib.parse.quote(callback_config.cloud_id, safe="")
-    encoded_password = urllib.parse.quote(callback_config.callback_password, safe="")
     endpoint_for_logging = (
         f"{callback_config.callback_host}/netsapiens/callbacks/{encoded_cloud_id}/active-domains"
     )
-    path = f"/netsapiens/callbacks/{encoded_cloud_id}/active-domains?password={encoded_password}"
-
     callback_client = ApiClient(
         callback_config.callback_host,
         timeout_seconds=_ACTIVE_DOMAINS_TIMEOUT_SECONDS,
         secrets_to_mask=(callback_config.callback_password,),
     )
-    print(f"Fetching active domains from {endpoint_for_logging}...")
+    print(f"Fetching active domains from {endpoint_for_logging} (page size {_ACTIVE_DOMAINS_PAGE_SIZE})...")
+
+    first_page = _fetch_active_domains_page(callback_client, callback_config, endpoint_for_logging, None)
+    active_domains = list(first_page.domains.active_domains)
+    editable_domains = first_page.domains.editable_domains
+    page_starts_seen: set[str] = set()
+    next_page_start = first_page.next_page_start
+    pages = 1
+    while next_page_start is not None:
+        _check_next_page_start(endpoint_for_logging, next_page_start, page_starts_seen, pages)
+        page_starts_seen.add(next_page_start)
+        page = _fetch_active_domains_page(callback_client, callback_config, endpoint_for_logging, next_page_start)
+        if set(page.domains.editable_domains) != set(editable_domains):
+            raise RuntimeError(
+                f"Active domains from {endpoint_for_logging} changed editableDomains between pages "
+                f"(pageStart='{next_page_start}')"
+            )
+        active_domains.extend(page.domains.active_domains)
+        next_page_start = page.next_page_start
+        pages += 1
+
+    result = ActiveDomains(
+        active_domains=list(dict.fromkeys(active_domains)),
+        editable_domains=editable_domains,
+    )
+    print(
+        f"Loaded active domains from Messaging API: pages={pages}, "
+        f"activeDomains count={len(result.active_domains)} "
+        f"{_format_list_preview(result.active_domains)}, "
+        f"editableDomains count={len(result.editable_domains)} "
+        f"{_format_list_preview(result.editable_domains)}"
+    )
+    return result
+
+
+def _check_next_page_start(endpoint_for_logging: str, next_page_start: str, page_starts_seen: set[str], pages: int) -> None:
+    if next_page_start in page_starts_seen:
+        raise RuntimeError(f"Active domains from {endpoint_for_logging} repeat the page start '{next_page_start}'")
+    if pages >= _ACTIVE_DOMAINS_MAX_PAGES:
+        raise RuntimeError(f"Active domains from {endpoint_for_logging} exceed {_ACTIVE_DOMAINS_MAX_PAGES} pages")
+
+
+def _fetch_active_domains_page(
+    callback_client: "ApiClient",
+    callback_config: CallbackConfig,
+    endpoint_for_logging: str,
+    page_start: Optional[str],
+) -> ActiveDomainsPage:
+    encoded_cloud_id = urllib.parse.quote(callback_config.cloud_id, safe="")
+    encoded_password = urllib.parse.quote(callback_config.callback_password, safe="")
+    path = (
+        f"/netsapiens/callbacks/{encoded_cloud_id}/active-domains"
+        f"?password={encoded_password}&size={_ACTIVE_DOMAINS_PAGE_SIZE}"
+    )
+    if page_start is not None:
+        path += f"&pageStart={urllib.parse.quote(page_start, safe='')}"
+    page_description = "first page" if page_start is None else f"pageStart='{page_start}'"
 
     success, response = callback_client.get_with_status(path)
     if not success:
-        raise RuntimeError(f"Failed to fetch active domains from {endpoint_for_logging}: {callback_client.last_error}")
+        raise RuntimeError(
+            f"Failed to fetch active domains from {endpoint_for_logging} ({page_description}): "
+            f"{callback_client.last_error}"
+        )
     if response is None:
         raise RuntimeError(
-            f"Active domains response from {endpoint_for_logging} has an empty or unparseable body "
-            f"({callback_client.last_error})"
+            f"Active domains response from {endpoint_for_logging} ({page_description}) has an empty or "
+            f"unparseable body ({callback_client.last_error})"
         )
-
-    active_domains = parse_active_domains(response)
-    print(
-        f"Loaded active domains from Messaging API: "
-        f"activeDomains count={len(active_domains.active_domains)} "
-        f"{_format_list_preview(active_domains.active_domains)}, "
-        f"editableDomains count={len(active_domains.editable_domains)} "
-        f"{_format_list_preview(active_domains.editable_domains)}"
-    )
-    return active_domains
+    return parse_active_domains_page(response)
 
 
-def parse_active_domains(data: Any) -> ActiveDomains:
-    """Validate the active-domains payload and return deduplicated domain lists."""
+def parse_active_domains_page(data: Any) -> ActiveDomainsPage:
+    """Validate one page of the active-domains payload and return its deduplicated domain lists."""
     if not isinstance(data, dict):
         raise RuntimeError(f"Expected active domains object, got {type(data).__name__}")
-    return ActiveDomains(
-        active_domains=_parse_domain_name_list(data, "activeDomains"),
-        editable_domains=_parse_domain_name_list(data, "editableDomains"),
+    return ActiveDomainsPage(
+        domains=ActiveDomains(
+            active_domains=_parse_domain_name_list(data, "activeDomains"),
+            editable_domains=_parse_domain_name_list(data, "editableDomains"),
+        ),
+        next_page_start=_parse_next_page_start(data),
     )
+
+
+def _parse_next_page_start(data: dict) -> Optional[str]:
+    if "nextPageStart" not in data:
+        raise RuntimeError(
+            "Missing 'nextPageStart' in active domains response; the callback host does not support paging"
+        )
+    value = data["nextPageStart"]
+    if value is None:
+        return None
+    if not isinstance(value, str) or not value.strip():
+        raise RuntimeError(f"Invalid 'nextPageStart' in active domains response: {value!r}")
+    return value
 
 
 def _parse_domain_name_list(data: dict, field_name: str) -> list[str]:

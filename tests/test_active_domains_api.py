@@ -104,15 +104,15 @@ class FetchActiveDomainsTest(unittest.TestCase):
             result = sm.fetch_active_domains(make_callback_config(cloud_id))
         return result, urlopen
 
-    def test_request_uses_exact_encoded_cloud_id_encoded_password_timeout_and_no_bearer_token(self):
-        body = json.dumps({"activeDomains": ["DomainA"], "editableDomains": []})
+    def test_request_uses_exact_encoded_cloud_id_encoded_password_page_size_timeout_and_no_bearer_token(self):
+        body = json.dumps({"activeDomains": ["DomainA"], "editableDomains": [], "nextPageStart": None})
 
         result, urlopen = self.fetch_with_body(body, cloud_id="CLOUD*")
 
         request = urlopen.call_args.args[0]
         self.assertEqual(
             request.full_url,
-            f"{CALLBACK_HOST}/netsapiens/callbacks/CLOUD%2A/active-domains?password=p%40ss%2Fword",
+            f"{CALLBACK_HOST}/netsapiens/callbacks/CLOUD%2A/active-domains?password=p%40ss%2Fword&size=1000",
         )
         self.assertEqual(request.get_method(), "GET")
         self.assertIsNone(request.get_header("Authorization"))
@@ -124,6 +124,7 @@ class FetchActiveDomainsTest(unittest.TestCase):
         body = json.dumps({
             "activeDomains": ["DomainA", "DomainB", "DomainA", "domaina"],
             "editableDomains": ["DomainB", "DomainB"],
+            "nextPageStart": None,
         })
 
         result, _ = self.fetch_with_body(body)
@@ -132,7 +133,7 @@ class FetchActiveDomainsTest(unittest.TestCase):
         self.assertEqual(result.editable_domains, ["DomainB"])
 
     def test_empty_lists_are_valid_result(self):
-        result, _ = self.fetch_with_body(json.dumps({"activeDomains": [], "editableDomains": []}))
+        result, _ = self.fetch_with_body(json.dumps({"activeDomains": [], "editableDomains": [], "nextPageStart": None}))
 
         self.assertEqual(result.active_domains, [])
         self.assertEqual(result.editable_domains, [])
@@ -149,6 +150,8 @@ class FetchActiveDomainsTest(unittest.TestCase):
             json.dumps({"activeDomains": ["DomainA", 1], "editableDomains": []}),
             json.dumps({"activeDomains": ["DomainA", " "], "editableDomains": []}),
             json.dumps({"activeDomains": "DomainA", "editableDomains": []}),
+            json.dumps({"activeDomains": ["DomainA"], "editableDomains": [], "nextPageStart": ""}),
+            json.dumps({"activeDomains": ["DomainA"], "editableDomains": [], "nextPageStart": 1}),
         ]
         for body in invalid_bodies:
             with self.subTest(body=body):
@@ -178,6 +181,90 @@ class FetchActiveDomainsTest(unittest.TestCase):
         output = " ".join(str(call.args) for call in printed.call_args_list) + str(raised.exception)
         self.assertNotIn(CALLBACK_PASSWORD, output)
         self.assertNotIn(urllib.parse.quote(CALLBACK_PASSWORD, safe=""), output)
+
+
+def page_body(active, next_page_start, editable=("EditA",)) -> FakeResponse:
+    return FakeResponse(json.dumps({
+        "activeDomains": list(active),
+        "editableDomains": list(editable),
+        "nextPageStart": next_page_start,
+    }))
+
+
+class FetchActiveDomainsPagingTest(unittest.TestCase):
+
+    def fetch(self, responses):
+        with mock.patch("urllib.request.urlopen", side_effect=responses) as urlopen, mock.patch("builtins.print"):
+            result = sm.fetch_active_domains(make_callback_config())
+        return result, urlopen
+
+    def fetch_failure(self, responses) -> str:
+        with mock.patch("urllib.request.urlopen", side_effect=responses), mock.patch("builtins.print"):
+            with self.assertRaises(RuntimeError) as raised:
+                sm.fetch_active_domains(make_callback_config())
+        return str(raised.exception)
+
+    def test_pages_are_read_until_next_page_start_is_null(self):
+        responses = [
+            page_body(["DomainA", "Domain B"], "Domain B"),
+            page_body(["DomainC", "DomainD"], "DomainD"),
+            page_body(["DomainE"], None),
+        ]
+
+        result, urlopen = self.fetch(responses)
+
+        self.assertEqual(result.active_domains, ["DomainA", "Domain B", "DomainC", "DomainD", "DomainE"])
+        self.assertEqual(result.editable_domains, ["EditA"])
+        urls = [call.args[0].full_url for call in urlopen.call_args_list]
+        base = f"{CALLBACK_HOST}/netsapiens/callbacks/CLOUD/active-domains?password=p%40ss%2Fword&size=1000"
+        self.assertEqual(urls, [base, f"{base}&pageStart=Domain%20B", f"{base}&pageStart=DomainD"])
+
+    def test_failure_of_a_later_page_fails_the_whole_fetch(self):
+        message = self.fetch_failure([page_body(["DomainA"], "DomainA"), http_error(503)])
+
+        self.assertIn("pageStart='DomainA'", message)
+        self.assertIn("HTTP 503", message)
+
+    def test_invalid_later_page_fails_the_whole_fetch(self):
+        message = self.fetch_failure([page_body(["DomainA"], "DomainA"), FakeResponse("")])
+
+        self.assertIn("pageStart='DomainA'", message)
+
+    def test_response_without_next_page_start_fails_because_the_host_does_not_support_paging(self):
+        message = self.fetch_failure([FakeResponse(json.dumps({"activeDomains": ["DomainA"], "editableDomains": []}))])
+
+        self.assertIn("does not support paging", message)
+
+    def test_repeated_page_start_fails_instead_of_looping(self):
+        responses = [
+            page_body(["DomainA"], "DomainA"),
+            page_body(["DomainB"], "DomainB"),
+            page_body(["DomainA"], "DomainA"),
+        ]
+
+        message = self.fetch_failure(responses)
+
+        self.assertIn("repeat the page start 'DomainA'", message)
+
+    def test_too_many_pages_fail(self):
+        responses = [page_body([f"Domain{index}"], f"Domain{index}") for index in range(3)]
+
+        with mock.patch.object(sm, "_ACTIVE_DOMAINS_MAX_PAGES", 2):
+            message = self.fetch_failure(responses)
+
+        self.assertIn("exceed 2 pages", message)
+
+    def test_editable_domains_changed_between_pages_fail(self):
+        responses = [page_body(["DomainA"], "DomainA"), page_body(["DomainB"], None, editable=("EditB",))]
+
+        message = self.fetch_failure(responses)
+
+        self.assertIn("changed editableDomains between pages", message)
+
+    def test_domains_repeated_on_later_page_are_deduplicated(self):
+        result, _ = self.fetch([page_body(["DomainA"], "DomainA"), page_body(["DomainA", "DomainB"], None)])
+
+        self.assertEqual(result.active_domains, ["DomainA", "DomainB"])
 
 
 class RemovedConfigurationTest(unittest.TestCase):
