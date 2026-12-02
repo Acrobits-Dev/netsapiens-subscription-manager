@@ -380,7 +380,7 @@ class RecreateFailingSubscriptionsTest(unittest.TestCase):
         self.addCleanup(patcher.stop)
         return patcher.start()
 
-    def recreate(self, failing, subscriptions, active, available):
+    def recreate(self, failing, subscriptions, active, available, removal_allowed=True):
         selection = make_selection(active, available)
         with mock.patch.object(sm, "fetch_failing_subscriptions", return_value=failing):
             sm.recreate_failing_subscriptions(
@@ -391,6 +391,7 @@ class RecreateFailingSubscriptionsTest(unittest.TestCase):
                 current_subscriptions=subscriptions,
                 user_scope="Super User",
                 subscription_expires="2045-01-01 00:00:00",
+                removal_allowed=removal_allowed,
             )
 
     def test_active_domain_is_recreated(self):
@@ -411,6 +412,29 @@ class RecreateFailingSubscriptionsTest(unittest.TestCase):
         self.delete.assert_called_once_with(mock.ANY, "old")
         self.create.assert_not_called()
         self.mark.assert_called_once_with(mock.ANY, "old")
+
+    def test_inactive_domain_is_kept_when_removal_is_blocked(self):
+        subscription = make_subscription("old", "DomainB", sm.SubscriptionModel.MESSAGE)
+
+        self.recreate(
+            [sm.FailingSubscription(CLOUD_ID, "DomainB", "old")], [subscription], ["DomainA"], ["DomainA", "DomainB"],
+            removal_allowed=False,
+        )
+
+        self.delete.assert_not_called()
+        self.create.assert_not_called()
+        self.mark.assert_not_called()
+
+    def test_active_domain_is_recreated_when_removal_is_blocked(self):
+        subscription = make_subscription("old", "DomainA", sm.SubscriptionModel.MESSAGE)
+
+        self.recreate(
+            [sm.FailingSubscription(CLOUD_ID, "DomainA", "old")], [subscription], ["DomainA"], ["DomainA"],
+            removal_allowed=False,
+        )
+
+        self.delete.assert_called_once_with(mock.ANY, "old")
+        self.create.assert_called_once()
 
     def test_failed_delete_of_inactive_domain_does_not_mark_record(self):
         self.delete.return_value = False
@@ -526,13 +550,14 @@ class MainFlowTest(unittest.TestCase):
         self.assertEqual(report["configuration"]["allowed_domains"], ["DomainA"])
         self.assertEqual(report["summary"]["effective_domains_count"], 1)
 
-    def test_empty_active_domains_create_nothing(self):
+    def test_empty_active_domains_create_and_remove_nothing(self):
         active_domains = sm.ActiveDomains(active_domains=[], editable_domains=["DomainA"])
         with mock.patch.object(sm, "fetch_active_domains", return_value=active_domains):
             sm.main(sm.ProcessingContext())
 
         self.patches["create_subscription"].assert_not_called()
-        self.patches["delete_subscription"].assert_called_once_with(mock.ANY, "1")
+        self.patches["delete_subscription"].assert_not_called()
+        self.patches["send_status_report"].assert_called_once()
 
     def test_rotated_callback_password_is_sent_in_post_url_of_updated_subscriptions(self):
         client =self.patches["get_authenticated_api_client"].return_value.client

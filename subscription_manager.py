@@ -15,11 +15,13 @@ Use cases:
 
 Usage:
     subscription_manager.py                                   regular run
+    subscription_manager.py --allow-mass-removal              regular run that may remove subscriptions in bulk
     subscription_manager.py --purge-subscriptions             list subscriptions that would be purged
     subscription_manager.py --purge-subscriptions --execute   delete them
 """
 
 import argparse
+import http.client
 import json
 import os
 import re
@@ -40,7 +42,7 @@ from typing import Optional, Any, TypeVar, Callable
 # Version Constants
 # ===============================================
 
-SCRIPT_VERSION = "2.0"
+SCRIPT_VERSION = "2.1"
 REPORT_VERSION = 2
 
 
@@ -61,6 +63,7 @@ class ProcessingStage(Enum):
     SEND_STATUS_REPORT = "SEND_STATUS_REPORT"
     RECREATE_FAILING_SUBSCRIPTIONS = "RECREATE_FAILING_SUBSCRIPTIONS"
     PURGE_SUBSCRIPTIONS = "PURGE_SUBSCRIPTIONS"
+    EVALUATE_SUBSCRIPTION_REMOVAL = "EVALUATE_SUBSCRIPTION_REMOVAL"
 
 
 @dataclass
@@ -342,6 +345,8 @@ def _infer_error_code(stage: ProcessingStage) -> ErrorCode:
 
 
 _SCRIPT_LOG_ALLOWED_LEVELS = {"INFO", "WARN", "WARNING", "ERROR", "DEBUG"}
+_SCRIPT_LOG_ERROR_ATTEMPTS = 3
+_SCRIPT_LOG_RETRY_DELAY_SECONDS = 5.0
 
 
 def send_script_log(
@@ -349,6 +354,8 @@ def send_script_log(
     level: str,
     message: str,
     callstack: Optional[str] = None,
+    stage: Optional[str] = None,
+    error_code: Optional[str] = None,
 ) -> bool:
     """
     Send a script log to the callback host.
@@ -358,8 +365,11 @@ def send_script_log(
       - level (optional): INFO/WARN/WARNING/ERROR/DEBUG
       - message (required)
       - callstack (optional)
+      - scriptVersion, stage, errorCode (optional; older callback hosts ignore them)
 
-    Always logs locally to stdout; remote send is best-effort.
+    Always logs locally to stdout; remote send is best-effort. An ERROR log is sent up to
+    _SCRIPT_LOG_ERROR_ATTEMPTS times, because it is often the only sign that the script
+    cannot manage the subscriptions.
     """
     normalized_level = (level or "").strip().upper()
     if normalized_level not in _SCRIPT_LOG_ALLOWED_LEVELS:
@@ -368,9 +378,14 @@ def send_script_log(
     payload: dict = {
         "level": normalized_level,
         "message": message,
+        "scriptVersion": SCRIPT_VERSION,
     }
     if callstack:
         payload["callstack"] = callstack
+    if stage:
+        payload["stage"] = stage
+    if error_code:
+        payload["errorCode"] = error_code
 
     encoded_password = urllib.parse.quote(callback_config.callback_password, safe="")
     path = (
@@ -378,7 +393,11 @@ def send_script_log(
         f"?password={encoded_password}"
     )
 
-    callback_client = ApiClient(callback_config.callback_host)
+    callback_client = ApiClient(
+        callback_config.callback_host,
+        timeout_seconds=_CALLBACK_TIMEOUT_SECONDS,
+        secrets_to_mask=(callback_config.callback_password,),
+    )
 
     # Never log password (even encoded) to stdout.
     print(
@@ -386,12 +405,15 @@ def send_script_log(
         f"{callback_config.callback_host}/netsapiens/callbacks/{callback_config.cloud_id}/subscriptions-script-log..."
     )
 
-    success, _ = callback_client.post_json_with_status(path, payload)
-    if success:
-        print("[SCRIPT_LOG] Log sent successfully")
-        return True
-
-    print("[SCRIPT_LOG] Failed to send log")
+    attempts = _SCRIPT_LOG_ERROR_ATTEMPTS if normalized_level == "ERROR" else 1
+    for attempt in range(1, attempts + 1):
+        success, _ = callback_client.post_json_with_status(path, payload)
+        if success:
+            print("[SCRIPT_LOG] Log sent successfully")
+            return True
+        print(f"[SCRIPT_LOG] Failed to send log (attempt {attempt}/{attempts}): {callback_client.last_error}")
+        if attempt < attempts:
+            time.sleep(_SCRIPT_LOG_RETRY_DELAY_SECONDS)
     return False
 
 
@@ -435,8 +457,19 @@ def extract_domain_list(data: Any) -> list[DomainInfo]:
 # API Client
 # ===============================================
 
+_NETSAPIENS_TIMEOUT_SECONDS = 60.0
+_CALLBACK_TIMEOUT_SECONDS = 30.0
+_ERROR_BODY_MAX_CHARS = 500
+
+
 class ApiClient:
-    """Simple HTTP client with automatic Bearer token authentication."""
+    """
+    Simple HTTP client with automatic Bearer token authentication.
+
+    After a failed or empty request, last_error describes the cause (HTTP status and
+    a shortened response body, connection error, timeout, invalid JSON) with the
+    secrets_to_mask replaced, so callers can report why a request failed.
+    """
     
     def __init__(
         self,
@@ -444,12 +477,25 @@ class ApiClient:
         access_token: Optional[str] = None,
         token_refresher: Optional[Callable[[], str]] = None,
         timeout_seconds: Optional[float] = None,
+        secrets_to_mask: tuple[str, ...] = (),
     ):
         self.base_url = base_url.rstrip("/")
         self.access_token = access_token
         self.ssl_ctx = ssl.create_default_context()
         self._token_refresher = token_refresher
         self._timeout_seconds = timeout_seconds
+        self._secrets_to_mask = tuple(secret for secret in secrets_to_mask if secret)
+        self.last_error: Optional[str] = None
+
+    def _mask(self, text: str) -> str:
+        for secret in self._secrets_to_mask:
+            text = text.replace(secret, "****").replace(urllib.parse.quote(secret, safe=""), "****")
+        return text
+
+    def _fail(self, description: str) -> tuple[bool, Optional[dict]]:
+        self.last_error = self._mask(description)
+        print(f"Request failed: {self.last_error}")
+        return (False, None)
     
     def set_token(self, access_token: str):
         """Set the access token for authenticated requests."""
@@ -512,7 +558,9 @@ class ApiClient:
                 with self._open(request) as response:
                     response_body = response.read().decode("utf-8")
                     if response_body:
+                        self.last_error = None
                         return (True, json.loads(response_body))
+                    self.last_error = f"empty response body (HTTP {getattr(response, 'status', '2xx')})"
                     return (True, None)
             except urllib.error.HTTPError as e:
                 error_body = ""
@@ -535,19 +583,20 @@ class ApiClient:
                         print("Access token refreshed successfully, retrying request...")
                         continue
                     except Exception as refresh_error:
-                        print(f"Token refresh failed: {refresh_error}")
-                        return (False, None)
+                        return self._fail(f"token refresh failed: {refresh_error}")
 
-                print(f"HTTP Error {e.code}: {e.reason}")
+                description = f"HTTP {e.code} {e.reason}"
                 if error_body:
-                    print(f"Response: {error_body}")
-                return (False, None)
+                    description += f", body: {error_body[:_ERROR_BODY_MAX_CHARS]}"
+                return self._fail(description)
             except urllib.error.URLError as e:
-                print(f"URL Error: {e.reason}")
-                return (False, None)
+                return self._fail(f"connection error: {e.reason}")
             except json.JSONDecodeError as e:
+                self.last_error = f"invalid JSON response: {e}"
                 print(f"JSON decode error: {e}")
                 return (True, None)  # Request succeeded but response wasn't valid JSON
+            except (TimeoutError, OSError, http.client.HTTPException) as e:
+                return self._fail(f"{type(e).__name__}: {e}")
     
     def _open(self, request: urllib.request.Request):
         if self._timeout_seconds is None:
@@ -1032,6 +1081,36 @@ def _post_url_matches_callback_host(post_url: str, callback_host: str) -> bool:
     )
 
 
+# Path of post-urls created by this script: /netsapiens/callbacks/{cloud_id}/{message|message-session}.
+# Domain subscriptions created by Messaging (/netsapiens/callbacks/{cloud_id}/domain/{domain}/...)
+# deliberately do not match.
+_SCRIPT_POST_URL_PATH_PATTERN = re.compile(r"^/netsapiens/callbacks/([^/]+)/(message|message-session)$")
+
+
+def _script_post_url_cloud_id(post_url: str) -> Optional[str]:
+    match = _SCRIPT_POST_URL_PATH_PATTERN.match(urllib.parse.urlparse(post_url).path)
+    return urllib.parse.unquote(match.group(1)) if match else None
+
+
+def _own_cloud_ids(cloud_id: str) -> set[str]:
+    live_cloud_id = cloud_id.removesuffix(EDITABLE_VERSION_CLOUD_ID_SUFFIX)
+    return {live_cloud_id, f"{live_cloud_id}{EDITABLE_VERSION_CLOUD_ID_SUFFIX}"}
+
+
+def is_own_subscription(subscription: Subscription, config: Config) -> bool:
+    """
+    Return True for subscriptions this run manages: a message or messagesession subscription
+    on our callback host whose post-url follows the script's pattern for CLOUD_ID or its
+    editable version. Subscriptions of other cloud ids on the same callback host (for example
+    domains whose subscriptions Messaging manages itself) are never changed.
+    """
+    if subscription.model not in (SubscriptionModel.MESSAGE, SubscriptionModel.MESSAGE_SESSION):
+        return False
+    if not _post_url_matches_callback_host(subscription.post_url, config.callback_host):
+        return False
+    return _script_post_url_cloud_id(subscription.post_url) in _own_cloud_ids(config.cloud_id)
+
+
 def extract_subscriptions_for_callback_host(data: Any, callback_host: str) -> list[Subscription]:
     """Extract subscriptions whose post-url points to the configured callback host."""
     subscriptions = extract_subscriptions_from_api_response(data)
@@ -1084,7 +1163,7 @@ def review_subscriptions(
     """
     Analyze existing subscriptions against domain metadata and configuration.
     
-    - Subscriptions not targeting our callback host (config.callback_host) are filtered out.
+    - Subscriptions this run does not own (see is_own_subscription) are filtered out.
     - Subscriptions in domains not returned by the API are marked as unknown.
     - Domain selection comes from `selection` (Messaging activeDomains known to NetSapiens);
       subscriptions for known domains that are not selected are surfaced for removal.
@@ -1094,14 +1173,9 @@ def review_subscriptions(
     - Post-url routing (live vs editable cloud id) follows `selection.editable_domains`.
     """
     
-    # Filter out subscriptions that do not target our callback host to avoid touching foreign subscriptions.
     # NS API is fragile, in theory, we can still break foreign subscriptions by subscribing to the same domain,
     # but we just assume that that will not be the case.
-    subscriptions = [
-        subscription
-        for subscription in subscriptions
-        if _post_url_matches_callback_host(subscription.post_url, config.callback_host)
-    ]
+    subscriptions = [subscription for subscription in subscriptions if is_own_subscription(subscription, config)]
     
     domain_names = [info.domain for info in domain_infos]
 
@@ -1165,6 +1239,95 @@ def review_subscriptions(
 
 
 # ===============================================
+# Subscription Removal Decision
+# ===============================================
+
+# A run never removes subscriptions in bulk on its own: a wrong or empty active-domains list,
+# or a NetSapiens domain list that suddenly lacks many domains, must not take the callbacks
+# of a whole customer away. Bulk removal needs --allow-mass-removal or --purge-subscriptions.
+_MASS_REMOVAL_MAX_DOMAINS = 10
+_MASS_REMOVAL_MAX_SHARE = 0.2
+_MASS_REMOVAL_MIN_DOMAINS_FOR_SHARE = 3
+
+
+@dataclass
+class SubscriptionRemovalDecision:
+    """
+    One decision per run about removing subscriptions of domains that are not selected,
+    shared by the failing subscriptions recreation and the regular removal.
+    """
+    domains_to_remove: list[str]
+    managed_domains_count: int
+    blocked_reason: Optional[str]
+    overridden: bool
+
+    @property
+    def allowed(self) -> bool:
+        return self.blocked_reason is None or self.overridden
+
+
+def _mass_removal_reason(domains_to_remove: list[str], managed_domains_count: int, active_domains: list[str]) -> Optional[str]:
+    if not domains_to_remove:
+        return None
+    if not active_domains:
+        return "Messaging returned no active domains"
+    if len(domains_to_remove) > _MASS_REMOVAL_MAX_DOMAINS:
+        return f"more than {_MASS_REMOVAL_MAX_DOMAINS} domains would be removed"
+    if (
+        len(domains_to_remove) >= _MASS_REMOVAL_MIN_DOMAINS_FOR_SHARE
+        and len(domains_to_remove) > managed_domains_count * _MASS_REMOVAL_MAX_SHARE
+    ):
+        return f"more than {int(_MASS_REMOVAL_MAX_SHARE * 100)} % of the managed domains would be removed"
+    return None
+
+
+def evaluate_subscription_removal(
+    own_subscriptions: list[Subscription],
+    selection: DomainSelection,
+    allow_mass_removal: bool,
+) -> SubscriptionRemovalDecision:
+    """
+    Decide whether this run may remove the subscriptions of managed domains that are not selected
+    (inactive in Messaging or unknown to NetSapiens). Managed domains are the domains with at least
+    one own subscription at the start of the run.
+    """
+    managed_domains = sorted({subscription.domain for subscription in own_subscriptions})
+    domains_to_remove = [domain for domain in managed_domains if not selection.is_selected(domain)]
+    blocked_reason = _mass_removal_reason(domains_to_remove, len(managed_domains), selection.active_domains)
+    return SubscriptionRemovalDecision(
+        domains_to_remove=domains_to_remove,
+        managed_domains_count=len(managed_domains),
+        blocked_reason=blocked_reason,
+        overridden=blocked_reason is not None and allow_mass_removal,
+    )
+
+
+def report_subscription_removal_decision(callback_config: CallbackConfig, removal: SubscriptionRemovalDecision) -> None:
+    counts = (
+        f"domainsToRemove count={len(removal.domains_to_remove)} {_format_list_preview(removal.domains_to_remove)}, "
+        f"managedDomains={removal.managed_domains_count}"
+    )
+    print(f"[REMOVAL_DECISION] allowed={removal.allowed} reason={removal.blocked_reason} {counts}")
+    if removal.blocked_reason is None:
+        return
+    if removal.overridden:
+        send_script_log(
+            callback_config=callback_config,
+            level="INFO",
+            message=f"Subscription mass removal confirmed with --allow-mass-removal ({removal.blocked_reason}): {counts}",
+        )
+        return
+    send_script_log(
+        callback_config=callback_config,
+        level="ERROR",
+        message=(
+            f"Subscription removal blocked ({removal.blocked_reason}), no subscription is removed in this run: "
+            f"{counts}. Run the script with --allow-mass-removal to confirm the removal."
+        ),
+    )
+
+
+# ===============================================
 # Status Report Builder
 # ===============================================
 
@@ -1184,11 +1347,7 @@ def build_status_report(
     - Orphaned subscriptions (subscriptions for domains not in the API)
     - Subscriptions with issues (e.g., invalid active server)
     """
-    # Filter subscriptions to only those targeting our callback host
-    our_subscriptions = [
-        sub for sub in subscriptions
-        if _post_url_matches_callback_host(sub.post_url, config.callback_host)
-    ]
+    our_subscriptions = [sub for sub in subscriptions if is_own_subscription(sub, config)]
     
     domain_names = [info.domain for info in domain_infos]
 
@@ -1322,7 +1481,11 @@ def send_status_report(report: StatusReport, config: Config) -> bool:
     encoded_password = urllib.parse.quote(config.callback_password, safe='')
     path = f"/netsapiens/callbacks/{config.cloud_id}/subscriptions-status?password={encoded_password}"
     
-    callback_client = ApiClient(config.callback_host)
+    callback_client = ApiClient(
+        config.callback_host,
+        timeout_seconds=_CALLBACK_TIMEOUT_SECONDS,
+        secrets_to_mask=(config.callback_password,),
+    )
     
     url_for_logging = f"{config.callback_host}{path}"
     url_for_logging = url_for_logging.replace(encoded_password, "****")
@@ -1677,15 +1840,20 @@ def fetch_active_domains(callback_config: CallbackConfig) -> ActiveDomains:
     )
     path = f"/netsapiens/callbacks/{encoded_cloud_id}/active-domains?password={encoded_password}"
 
-    callback_client = ApiClient(callback_config.callback_host, timeout_seconds=_ACTIVE_DOMAINS_TIMEOUT_SECONDS)
+    callback_client = ApiClient(
+        callback_config.callback_host,
+        timeout_seconds=_ACTIVE_DOMAINS_TIMEOUT_SECONDS,
+        secrets_to_mask=(callback_config.callback_password,),
+    )
     print(f"Fetching active domains from {endpoint_for_logging}...")
 
     success, response = callback_client.get_with_status(path)
     if not success:
-        raise RuntimeError(f"Failed to fetch active domains from {endpoint_for_logging}")
+        raise RuntimeError(f"Failed to fetch active domains from {endpoint_for_logging}: {callback_client.last_error}")
     if response is None:
         raise RuntimeError(
-            f"Active domains response from {endpoint_for_logging} has an empty or unparseable body"
+            f"Active domains response from {endpoint_for_logging} has an empty or unparseable body "
+            f"({callback_client.last_error})"
         )
 
     active_domains = parse_active_domains(response)
@@ -1763,7 +1931,11 @@ def fetch_failing_subscriptions(callback_config: CallbackConfig) -> Optional[lis
         f"?password={encoded_password}"
     )
 
-    callback_client = ApiClient(callback_config.callback_host)
+    callback_client = ApiClient(
+        callback_config.callback_host,
+        timeout_seconds=_CALLBACK_TIMEOUT_SECONDS,
+        secrets_to_mask=(callback_config.callback_password,),
+    )
     print(
         f"Fetching failing subscriptions from "
         f"{callback_config.callback_host}/netsapiens/callbacks/{callback_config.cloud_id}/failing-subscriptions..."
@@ -1802,7 +1974,11 @@ def mark_failing_subscription_deleted(
         f"?subscriptionId={encoded_subscription_id}&password={encoded_password}"
     )
 
-    callback_client = ApiClient(callback_config.callback_host)
+    callback_client = ApiClient(
+        callback_config.callback_host,
+        timeout_seconds=_CALLBACK_TIMEOUT_SECONDS,
+        secrets_to_mask=(callback_config.callback_password,),
+    )
     success, _ = callback_client.delete_with_status(path)
     if success:
         print(f"Failing subscription record {subscription_id} marked as deleted on callback host")
@@ -1819,6 +1995,7 @@ def recreate_failing_subscriptions(
     current_subscriptions: list[Subscription],
     user_scope: str,
     subscription_expires: str,
+    removal_allowed: bool,
 ) -> None:
     """
     Fetch failing subscriptions from the callback host and recreate each on NetSapiens.
@@ -1828,7 +2005,8 @@ def recreate_failing_subscriptions(
          in the previously fetched current NS subscriptions).
       2. Create a new subscription for the same (domain, model) using the existing helper,
          only when the subscription's domain is selected in this run. A subscription of a
-         domain outside the selection is removed without replacement.
+         domain outside the selection is removed without replacement, unless the removal
+         decision of this run blocked removals (then it is left as it is).
       3. Mark the failing subscription record on the callback host as soft-deleted.
 
     A successful recreation emits an INFO log to the subscriptions-script-log endpoint;
@@ -1867,6 +2045,7 @@ def recreate_failing_subscriptions(
                 failing_subscription=failing_subscription,
                 user_scope=user_scope,
                 subscription_expires=subscription_expires,
+                removal_allowed=removal_allowed,
             )
         except Exception as recreate_error:
             stack_trace = _format_exception_stack_trace(recreate_error)
@@ -1898,6 +2077,7 @@ def _recreate_failing_subscription(
     failing_subscription: FailingSubscription,
     user_scope: str,
     subscription_expires: str,
+    removal_allowed: bool,
 ) -> None:
     """
     Recreate a single failing subscription on NetSapiens and mark the failing record as deleted.
@@ -1935,6 +2115,12 @@ def _recreate_failing_subscription(
         return
 
     if not selection.is_selected(existing_subscription.domain):
+        if not removal_allowed:
+            print(
+                f"[FAILING_SUB_RECREATE] Keeping failing subscription {existing_subscription.id} of inactive "
+                f"domain={existing_subscription.domain}: subscription removal is blocked in this run"
+            )
+            return
         _remove_failing_subscription_of_unselected_domain(
             client, callback_config, failing_subscription, existing_subscription
         )
@@ -2072,16 +2258,16 @@ def fetch_paginated(
         List of all items across all pages
         
     Raises:
-        RuntimeError: If the first page request fails
+        RuntimeError: If any page request fails, with its cause
     """
     all_items: list[T] = []
     start = 0
     
     while True:
-        response = client.get(f"{endpoint}?start={start}&limit={page_size}")
+        success, response = client.get_with_status(f"{endpoint}?start={start}&limit={page_size}")
         
-        if response is None:
-            raise RuntimeError(f"Failed to fetch {item_name}: No response (start={start})")
+        if not success or response is None:
+            raise RuntimeError(f"Failed to fetch {item_name} (start={start}): {client.last_error or 'no response'}")
         
         page_items = extractor(response)
         all_items.extend(page_items)
@@ -2114,30 +2300,27 @@ def get_domain_list(client: ApiClient) -> list[DomainInfo]:
 
 def fetch_subscriptions(
     client: ApiClient,
-    callback_host: Optional[str] = None
-) -> Optional[list[Subscription]]:
+    owned_by: Optional[Config] = None
+) -> list[Subscription]:
     """
     Fetch subscriptions from the NetSapiens API with pagination.
-    
+
     Args:
         client: The authenticated API client
-        callback_host: If provided, filter subscriptions to only those targeting this callback host
-        
-    Returns:
-        List of subscriptions, or None if the API request failed
+        owned_by: If provided, keep only subscriptions owned by this configuration (see is_own_subscription)
+
+    Raises:
+        RuntimeError with the cause when a page cannot be fetched
     """
-    try:
-        subscriptions = fetch_paginated(
-            client=client,
-            endpoint="/ns-api/v2/subscriptions",
-            extractor=extract_subscriptions_from_api_response,
-            item_name="subscriptions"
-        )
-    except RuntimeError:
-        return None
-    
-    if callback_host:
-        return [sub for sub in subscriptions if _post_url_matches_callback_host(sub.post_url, callback_host)]
+    subscriptions = fetch_paginated(
+        client=client,
+        endpoint="/ns-api/v2/subscriptions",
+        extractor=extract_subscriptions_from_api_response,
+        item_name="subscriptions"
+    )
+
+    if owned_by:
+        return [sub for sub in subscriptions if is_own_subscription(sub, owned_by)]
     return subscriptions
 
 # ===============================================
@@ -2153,8 +2336,12 @@ def _fetch_oauth_token(ns_api_host: str, oauth_config: OAuthConfig) -> tuple[str
     Returns (access_token, user_scope).
     Raises RuntimeError if the request fails or required fields are missing.
     """
-    token_client = ApiClient(ns_api_host)
-    response = token_client.post_json(
+    token_client = ApiClient(
+        ns_api_host,
+        timeout_seconds=_NETSAPIENS_TIMEOUT_SECONDS,
+        secrets_to_mask=(oauth_config.password, oauth_config.client_secret),
+    )
+    success, response = token_client.post_json_with_status(
         "/ns-api/v2/tokens",
         body={
             "grant_type": "password",
@@ -2165,8 +2352,12 @@ def _fetch_oauth_token(ns_api_host: str, oauth_config: OAuthConfig) -> tuple[str
         },
     )
 
+    if not success:
+        raise RuntimeError(f"Failed to fetch OAuth token from {ns_api_host}: {token_client.last_error}")
     if not response:
-        raise RuntimeError(f"Failed to fetch OAuth token from {ns_api_host}: Empty response from token request")
+        raise RuntimeError(
+            f"Failed to fetch OAuth token from {ns_api_host}: Empty response from token request ({token_client.last_error})"
+        )
 
     access_token = json_value(response, "access_token")
     user_scope = json_value(response, "scope")
@@ -2201,7 +2392,12 @@ def get_authenticated_api_client(
         token, _ = _fetch_oauth_token(config.ns_api_host, oauth_config)
         return token
 
-    client = ApiClient(config.ns_api_host, access_token=access_token, token_refresher=refresh_token)
+    client = ApiClient(
+        config.ns_api_host,
+        access_token=access_token,
+        token_refresher=refresh_token,
+        timeout_seconds=_NETSAPIENS_TIMEOUT_SECONDS,
+    )
 
     return AuthResult(client=client, user_scope=user_scope)
 
@@ -2209,21 +2405,10 @@ def get_authenticated_api_client(
 # Subscription Purge
 # ===============================================
 
-# Path of post-urls created by this script: /netsapiens/callbacks/{cloud_id}/{message|message-session}.
-# Domain subscriptions created by Messaging (/netsapiens/callbacks/{cloud_id}/domain/{domain}/...)
-# deliberately do not match.
-_SCRIPT_POST_URL_PATH_PATTERN = re.compile(r"^/netsapiens/callbacks/([^/]+)/(message|message-session)$")
-
-
 @dataclass
 class PurgeResult:
     matched_subscriptions: list[Subscription]
     failed_subscription_ids: list[str]
-
-
-def _script_post_url_cloud_id(post_url: str) -> Optional[str]:
-    match = _SCRIPT_POST_URL_PATH_PATTERN.match(urllib.parse.urlparse(post_url).path)
-    return match.group(1) if match else None
 
 
 def is_purgeable_subscription(subscription: Subscription, callback_host: str) -> bool:
@@ -2265,8 +2450,6 @@ def purge_subscriptions(context: ProcessingContext, execute: bool) -> PurgeResul
     set_stage(context, ProcessingStage.FETCH_SUBSCRIPTIONS)
     print("\nFetching subscriptions...")
     subscriptions = fetch_subscriptions(auth.client)
-    if subscriptions is None:
-        raise RuntimeError("Failed to fetch subscriptions: Empty response")
 
     matched = [
         subscription for subscription in subscriptions
@@ -2326,15 +2509,27 @@ def parse_arguments(argv: list[str]) -> argparse.Namespace:
         action="store_true",
         help="Together with --purge-subscriptions actually delete the listed subscriptions",
     )
+    parser.add_argument(
+        "--allow-mass-removal",
+        action="store_true",
+        help=(
+            "Regular run only: remove the subscriptions of inactive domains in this run even when the removal "
+            "is blocked as a mass removal (empty active domains, more than "
+            f"{_MASS_REMOVAL_MAX_DOMAINS} domains, or at least {_MASS_REMOVAL_MIN_DOMAINS_FOR_SHARE} domains "
+            f"and more than {int(_MASS_REMOVAL_MAX_SHARE * 100)} %% of the managed domains)"
+        ),
+    )
     args = parser.parse_args(argv)
     if args.execute and not args.purge_subscriptions:
         parser.error("--execute can only be used together with --purge-subscriptions")
+    if args.allow_mass_removal and args.purge_subscriptions:
+        parser.error("--allow-mass-removal cannot be used together with --purge-subscriptions")
     return args
 
 
 def describe_run_mode(args: argparse.Namespace) -> str:
     if not args.purge_subscriptions:
-        return ""
+        return " (mass removal allowed)" if args.allow_mass_removal else ""
     return " (purge mode, execute)" if args.execute else " (purge mode, dry run)"
 
 
@@ -2342,13 +2537,13 @@ def run(context: ProcessingContext, args: argparse.Namespace) -> None:
     if args.purge_subscriptions:
         purge_subscriptions(context, execute=args.execute)
     else:
-        main(context)
+        main(context, allow_mass_removal=args.allow_mass_removal)
 
 # ===============================================
 # Main
 # ===============================================
 
-def main(context: Optional[ProcessingContext] = None):
+def main(context: Optional[ProcessingContext] = None, allow_mass_removal: bool = False):
     if context is None:
         context = ProcessingContext()
     
@@ -2375,10 +2570,12 @@ def main(context: Optional[ProcessingContext] = None):
     set_stage(context, ProcessingStage.FETCH_SUBSCRIPTIONS)
     # List all subscriptions
     print("\nFetching subscriptions...")
-    subscriptions = fetch_subscriptions(client, callback_host=config.callback_host)
-    if subscriptions is None:
-        raise RuntimeError("Failed to fetch subscriptions: Empty response")
-    print(f"Found {len(subscriptions)} subscriptions for callback host {config.callback_host}:")
+    subscriptions = fetch_subscriptions(client, owned_by=config)
+    print(f"Found {len(subscriptions)} subscriptions of cloudId {config.cloud_id} on callback host {config.callback_host}:")
+
+    set_stage(context, ProcessingStage.EVALUATE_SUBSCRIPTION_REMOVAL)
+    removal = evaluate_subscription_removal(subscriptions, selection, allow_mass_removal)
+    report_subscription_removal_decision(callback_config, removal)
 
     # Calculate expiration date (20 years from now) — used by both the failing
     # subscriptions recreation stage below and the subscription mutation stage later.
@@ -2394,14 +2591,13 @@ def main(context: Optional[ProcessingContext] = None):
         current_subscriptions=subscriptions,
         user_scope=user_scope,
         subscription_expires=subscription_expires,
+        removal_allowed=removal.allowed,
     )
 
     set_stage(context, ProcessingStage.FETCH_SUBSCRIPTIONS)
     print("\nRe-fetching subscriptions after failing subscription recreation...")
-    subscriptions = fetch_subscriptions(client, callback_host=config.callback_host)
-    if subscriptions is None:
-        raise RuntimeError("Failed to re-fetch subscriptions after failing subscription recreation")
-    print(f"Found {len(subscriptions)} subscriptions for callback host {config.callback_host} after recreation")
+    subscriptions = fetch_subscriptions(client, owned_by=config)
+    print(f"Found {len(subscriptions)} subscriptions of cloudId {config.cloud_id} after recreation")
 
     subs_review = review_subscriptions(
         subscriptions,
@@ -2427,8 +2623,12 @@ def main(context: Optional[ProcessingContext] = None):
     failed_updates: list[str] = []
     failed_creates: list[str] = []
 
-    # delete subs in inactive domains and unknown domains
-    subscriptions_to_delete = subs_review.subscriptions_in_inactive_domains + subs_review.subscriptions_in_unknown_domains
+    # Delete subs in inactive and unknown domains, only of the domains the removal decision of this run allowed.
+    subscriptions_to_delete = [
+        subscription
+        for subscription in subs_review.subscriptions_in_inactive_domains + subs_review.subscriptions_in_unknown_domains
+        if removal.allowed and subscription.domain in removal.domains_to_remove
+    ]
     for subscription in subscriptions_to_delete:
         print(f"Deleting subscription: {subscription.id}")
         if not delete_subscription(client, subscription.id):
@@ -2522,8 +2722,6 @@ def main(context: Optional[ProcessingContext] = None):
     # Re-fetch subscriptions to get the latest state after all create/update/delete operations
     print("\nRe-fetching subscriptions for status report...")
     updated_subscriptions = fetch_subscriptions(client)
-    if updated_subscriptions is None:
-        raise RuntimeError("Failed to re-fetch subscriptions for status report")
     print(f"Found {len(updated_subscriptions)} total subscriptions")
     
     set_stage(context, ProcessingStage.BUILD_STATUS_REPORT)
@@ -2596,6 +2794,8 @@ if __name__ == "__main__":
                         f"Subscriptions script failed, code={error_code.value}, stage={failure_stage.value}: {e}"
                     ),
                     callstack=stack_trace,
+                    stage=failure_stage.value,
+                    error_code=error_code.value,
                 )
                 if not ok:
                     print("[WARN] Remote error log failed; see stdout for details")

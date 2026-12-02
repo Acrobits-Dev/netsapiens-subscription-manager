@@ -135,7 +135,7 @@ class PurgeSubscriptionsTest(unittest.TestCase):
         self.assertEqual(self.mocks["send_script_log"].call_args.kwargs["level"], "ERROR")
 
     def test_failed_subscription_fetch_deletes_nothing(self):
-        self.mocks["fetch_subscriptions"].return_value = None
+        self.mocks["fetch_subscriptions"].side_effect = RuntimeError("Failed to fetch subscriptions (start=0): HTTP 500")
 
         with self.assertRaises(RuntimeError):
             sm.purge_subscriptions(sm.ProcessingContext(), execute=True)
@@ -161,12 +161,21 @@ class ArgumentsTest(unittest.TestCase):
         with mock.patch("sys.stderr"), self.assertRaises(SystemExit):
             sm.parse_arguments(["--execute"])
 
+    def test_allow_mass_removal_is_for_regular_run_only(self):
+        args = sm.parse_arguments(["--allow-mass-removal"])
+
+        self.assertTrue(args.allow_mass_removal)
+        self.assertEqual(sm.describe_run_mode(args), " (mass removal allowed)")
+        with mock.patch("sys.stderr"), self.assertRaises(SystemExit):
+            sm.parse_arguments(["--purge-subscriptions", "--allow-mass-removal"])
+
     def test_run_dispatches_by_mode(self):
         with mock.patch.object(sm, "main") as regular, mock.patch.object(sm, "purge_subscriptions") as purge:
             sm.run(sm.ProcessingContext(), sm.parse_arguments([]))
+            sm.run(sm.ProcessingContext(), sm.parse_arguments(["--allow-mass-removal"]))
             sm.run(sm.ProcessingContext(), sm.parse_arguments(["--purge-subscriptions", "--execute"]))
 
-        regular.assert_called_once()
+        self.assertEqual([call.kwargs["allow_mass_removal"] for call in regular.call_args_list], [False, True])
         purge.assert_called_once_with(mock.ANY, execute=True)
 
 
